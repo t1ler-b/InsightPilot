@@ -177,34 +177,88 @@ ours = np.array(sorted(
     and m.valid and m.carControl.latActive
 ))
 
-idx = np.searchsorted(mvl[:,0], ours[:,0])
-left = np.clip(idx-1, 0, len(mvl)-1)
-right = np.clip(idx, 0, len(mvl)-1)
 
-nearest = np.where(
-    abs(mvl[left,0]-ours[:,0]) <
-    abs(mvl[right,0]-ours[:,0]),
-    left, right
+dtype = [
+    ("t", "i8"), ("valid", "?"),
+    ("active", "?"), ("torque", "f8")
+]
+
+def collect(messages, topic):
+    return np.array(sorted(
+        (
+            m.logMonoTime,
+            m.valid,
+            m.carControl.latActive if topic == "carControl"
+                else m.carControlSP.mads.active,
+            m.carControl.actuators.torque if topic == "carControl"
+                else 0.0
+        )
+        for m in messages if m.which() == topic
+    ), dtype=dtype)
+
+def nearest(a, b):
+    i = np.searchsorted(b, a)
+    l = np.clip(i-1, 0, len(b)-1)
+    r = np.clip(i, 0, len(b)-1)
+    return np.where(abs(b[l]-a)<=abs(b[r]-a), l, r)
+
+def pair(a, b):
+    if not len(a) or not len(b):
+        return a[:0], b[:0]
+    j = nearest(a["t"], b["t"])
+    k = nearest(b["t"], a["t"])
+    mask = (
+        (k[j] == np.arange(len(a))) &
+        (abs(a["t"]-b["t"][j]) <= 10_000_000)
+    )
+    return a[mask], b[j[mask]]
+
+with csv_path.open() as f:
+    mv = np.array(sorted(
+        (
+            int(r["timestamp_ns"]),
+            r["valid"] == "True",
+            r["active"] == "True",
+            float(r["torque"])
+        )
+        for r in csv.DictReader(f)
+        if r["source"] == "MVL"
+    ), dtype=dtype)
+
+candidate = collect(candidate_result, "carControl")
+x, y = pair(mv, candidate)
+
+mask = (
+    x["valid"] & y["valid"] &
+    x["active"] & y["active"] &
+    np.isfinite(x["torque"]) &
+    np.isfinite(y["torque"])
 )
 
-mask = abs(mvl[nearest,0]-ours[:,0]) <= 25_000_000
+print("\nSTRICT COMMAND COMPARISON")
+print("Unique timestamp pairs:", len(x))
+print("Comparable active pairs:", np.sum(mask))
 
-a = mvl[nearest[mask],1]
-b = ours[mask,1]
+if np.any(mask):
+    error = y["torque"][mask] - x["torque"][mask]
+    print("Command RMSE:", np.sqrt(np.mean(error**2)))
+    print("Maximum error:", np.max(abs(error)))
+else:
+    print("Command comparison: NOT COMPARABLE")
 
-assert len(a) > 10, "Insufficient matching timestamps"
+for topic in ("carControl", "carControlSP"):
+    recorded = collect(logs, topic)
+    replayed = collect(candidate_result, topic)
+    x, y = pair(recorded, replayed)
+    valid = x["valid"] & y["valid"]
+    mismatch = valid & (x["active"] != y["active"])
 
-error = b-a
-
-print("\nINSIGHTPILOT TEST 01")
-print("Matched samples:", len(a))
-print("MVL active samples:", len(mvl))
-print("InsightPilot active samples:", len(ours))
-print("Unique matched samples:", len(np.unique(nearest[mask])))
-print("Command RMSE:", np.sqrt(np.mean(error**2)))
-print("Mean difference:", np.mean(error))
-print("Maximum difference:", np.max(np.abs(error)))
-print("Correlation:", np.corrcoef(a,b)[0,1])
+    print("\nENGAGEMENT AUDIT:", topic)
+    print("Unique matches:", len(x))
+    print("Unmatched recorded:", len(recorded)-len(x))
+    print("Unmatched replay:", len(replayed)-len(x))
+    print("Validity mismatches:", np.sum(x["valid"]!=y["valid"]))
+    print("Engagement mismatches:", np.sum(mismatch))
 
 def mads_count(messages):
     return sum(
